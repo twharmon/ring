@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -1336,6 +1337,485 @@ func TestOpenCapacity(t *testing.T) {
 		}
 		if len(gotSmaller) != 1 || gotSmaller[0] != 99 {
 			t.Fatalf("want [99]; got %v", gotSmaller)
+		}
+	})
+}
+
+func TestScanAfter(t *testing.T) {
+	t.Run("basic filtering and multi-chunk scan", func(t *testing.T) {
+		const capacity = 120
+		const total = 150
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_basic.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= total; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+
+		// WithAfter(0) imposes no lower bound and returns all retained records.
+		var all []int64
+		for rec, err := range db.Scan(ring.WithAfter(0)) {
+			if err != nil {
+				t.Fatalf("WithAfter(0): %s", err)
+			}
+			all = append(all, rec.ID)
+		}
+		if len(all) != capacity {
+			t.Fatalf("WithAfter(0): want %d records; got %d", capacity, len(all))
+		}
+		for i, id := range all {
+			want := int64(total - i)
+			if id != want {
+				t.Fatalf("WithAfter(0) idx %d: want %d; got %d", i, want, id)
+			}
+		}
+
+		// WithAfter(70) spans > scanChunkSize (64): yields 150..71 (80 records).
+		var got []int64
+		for rec, err := range db.Scan(ring.WithAfter(70)) {
+			if err != nil {
+				t.Fatalf("WithAfter(70): %s", err)
+			}
+			got = append(got, rec.ID)
+		}
+		if len(got) != 80 {
+			t.Fatalf("WithAfter(70): want 80 records; got %d", len(got))
+		}
+		for i, id := range got {
+			want := int64(total - i)
+			if id != want {
+				t.Fatalf("WithAfter(70) idx %d: want %d; got %d", i, want, id)
+			}
+		}
+	})
+
+	t.Run("empty and boundary results", func(t *testing.T) {
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_empty.db"), ring.Records(16))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for _, after := range []uint64{0, 1, math.MaxUint64} {
+			for rec, err := range db.Scan(ring.WithAfter(after)) {
+				t.Fatalf("empty db WithAfter(%d): expected empty; got rec=%+v err=%v", after, rec, err)
+			}
+		}
+
+		if err := db.Append(item{ID: 1}); err != nil {
+			t.Fatalf("append 1: %s", err)
+		}
+		for rec, err := range db.Scan(ring.WithAfter(1)) {
+			t.Fatalf("single record WithAfter(1): expected empty; got rec=%+v err=%v", rec, err)
+		}
+
+		for i := int64(2); i <= 5; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		for _, after := range []uint64{5, 6, 100, math.MaxUint64} {
+			for rec, err := range db.Scan(ring.WithAfter(after)) {
+				t.Fatalf("head=5 WithAfter(%d): expected empty; got rec=%+v err=%v", after, rec, err)
+			}
+		}
+	})
+
+	t.Run("exact retention boundary", func(t *testing.T) {
+		const capacity = 10
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_retention.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= 20; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		// Retained: 11..20 (currentOldest=11, headSeq=20).
+		// WithAfter(10): seq 10 was evicted, but 11..20 are all retained -> no lap.
+		var got []int64
+		for rec, err := range db.Scan(ring.WithAfter(10)) {
+			if err != nil {
+				t.Fatalf("WithAfter(10): %s", err)
+			}
+			got = append(got, rec.ID)
+		}
+		want := []int64{20, 19, 18, 17, 16, 15, 14, 13, 12, 11}
+		if len(got) != len(want) {
+			t.Fatalf("WithAfter(10): want %v; got %v", want, got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("WithAfter(10): want %v; got %v", want, got)
+			}
+		}
+
+		// WithAfter(9): seq 10 is missing -> ErrLapped immediately with 0 records.
+		var count int
+		var lapped bool
+		for _, err := range db.Scan(ring.WithAfter(9)) {
+			if errors.Is(err, ring.ErrLapped) {
+				lapped = true
+				continue
+			}
+			if err != nil {
+				t.Fatalf("WithAfter(9): unexpected err: %s", err)
+			}
+			count++
+		}
+		if !lapped || count != 0 {
+			t.Fatalf("WithAfter(9): want lapped=true count=0; got lapped=%v count=%d", lapped, count)
+		}
+	})
+
+	t.Run("mid-scan appends without false lap", func(t *testing.T) {
+		const capacity = 100
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_mid_nolap.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= capacity; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+
+		var got []int64
+		for rec, err := range db.Scan(ring.WithAfter(20)) {
+			if err != nil {
+				t.Fatalf("scan: %s", err)
+			}
+			got = append(got, rec.ID)
+			if len(got) == 1 {
+				// Evict 1..20 so currentOldest becomes 21 (== minSeq); must not lap.
+				for i := int64(capacity + 1); i <= capacity+20; i++ {
+					if err := db.Append(item{ID: i}); err != nil {
+						t.Fatalf("append inside scan: %s", err)
+					}
+				}
+			}
+		}
+		if len(got) != 80 {
+			t.Fatalf("want 80 records (100..21); got %d", len(got))
+		}
+		for i, id := range got {
+			want := int64(100 - i)
+			if id != want {
+				t.Fatalf("idx %d: want %d; got %d", i, want, id)
+			}
+		}
+	})
+
+	t.Run("mid-scan appends causing lap", func(t *testing.T) {
+		const capacity = 100
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_mid_lap.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= capacity; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+
+		var cur ring.Cursor
+		var count int
+		var lapped bool
+		for _, err := range db.Scan(ring.WithAfter(20), ring.WithCursor(&cur)) {
+			if err != nil {
+				if errors.Is(err, ring.ErrLapped) {
+					lapped = true
+					break
+				}
+				t.Fatalf("unexpected err: %s", err)
+			}
+			count++
+			if count == 1 {
+				// Evict 1..21 so currentOldest becomes 22 (> minSeq=21).
+				for i := int64(capacity + 1); i <= capacity+21; i++ {
+					if err := db.Append(item{ID: i}); err != nil {
+						t.Fatalf("append inside scan: %s", err)
+					}
+				}
+			}
+		}
+		if !lapped {
+			t.Fatalf("expected ErrLapped mid-scan")
+		}
+		if count != 64 {
+			t.Fatalf("want 64 yielded records from chunk 1; got %d", count)
+		}
+		if cur.Seq != 37 {
+			t.Fatalf("want cursor seq 37; got %d", cur.Seq)
+		}
+	})
+
+	t.Run("early break during chunk 1 avoids lap", func(t *testing.T) {
+		const capacity = 100
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_early_break.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= capacity; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+
+		var got []int64
+		for rec, err := range db.Scan(ring.WithAfter(10)) {
+			if err != nil {
+				t.Fatalf("unexpected err: %s", err)
+			}
+			got = append(got, rec.ID)
+			if len(got) == 1 {
+				// Evict seq 11 (minSeq) while we only consume 5 records from chunk 1.
+				for i := int64(capacity + 1); i <= capacity+15; i++ {
+					if err := db.Append(item{ID: i}); err != nil {
+						t.Fatalf("append inside scan: %s", err)
+					}
+				}
+			}
+			if len(got) == 5 {
+				break
+			}
+		}
+		want := []int64{100, 99, 98, 97, 96}
+		if len(got) != len(want) {
+			t.Fatalf("want %v; got %v", want, got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("want %v; got %v", want, got)
+			}
+		}
+	})
+
+	t.Run("interaction with WithLimit", func(t *testing.T) {
+		const capacity = 10
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_limit.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= 20; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		// Retained: 11..20.
+
+		// Limit <= 0 returns empty without error even if after is lapped.
+		for _, lim := range []int{0, -1} {
+			for rec, err := range db.Scan(ring.WithAfter(5), ring.WithLimit(lim)) {
+				t.Fatalf("limit=%d WithAfter(5): expected empty; got rec=%+v err=%v", lim, rec, err)
+			}
+		}
+
+		// WithAfter + WithLimit caps yielded records when not lapped.
+		var got []int64
+		for rec, err := range db.Scan(ring.WithAfter(12), ring.WithLimit(3)) {
+			if err != nil {
+				t.Fatalf("WithAfter(12) WithLimit(3): %s", err)
+			}
+			got = append(got, rec.ID)
+		}
+		want := []int64{20, 19, 18}
+		if len(got) != len(want) {
+			t.Fatalf("want %v; got %v", want, got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("want %v; got %v", want, got)
+			}
+		}
+
+		// Already-lapped WithAfter + WithLimit immediately yields ErrLapped with 0 records.
+		var count int
+		var lapped bool
+		for _, err := range db.Scan(ring.WithAfter(5), ring.WithLimit(5)) {
+			if errors.Is(err, ring.ErrLapped) {
+				lapped = true
+				continue
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %s", err)
+			}
+			count++
+		}
+		if !lapped || count != 0 {
+			t.Fatalf("want lapped=true count=0; got lapped=%v count=%d", lapped, count)
+		}
+	})
+
+	t.Run("interaction with WithCursor", func(t *testing.T) {
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_cursor.db"), ring.Records(16))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= 10; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+
+		// Paginate records after seq 3 (i.e. 10..4) in pages of 3.
+		var cur ring.Cursor
+		var all []int64
+		for range 4 {
+			var page []int64
+			for rec, err := range db.Scan(ring.WithAfter(3), ring.WithLimit(3), ring.WithCursor(&cur)) {
+				if err != nil {
+					t.Fatalf("scan page: %s", err)
+				}
+				page = append(page, rec.ID)
+			}
+			all = append(all, page...)
+		}
+		want := []int64{10, 9, 8, 7, 6, 5, 4}
+		if len(all) != len(want) {
+			t.Fatalf("want %v; got %v", want, all)
+		}
+		for i := range want {
+			if all[i] != want[i] {
+				t.Fatalf("want %v; got %v", want, all)
+			}
+		}
+		if cur.Seq != 4 {
+			t.Fatalf("want cursor seq 4; got %d", cur.Seq)
+		}
+
+		// Incremental polling pattern: capture newest seq on first yielded record.
+		var lastSeq uint64
+		var poll1 []int64
+		var c1 ring.Cursor
+		for rec, err := range db.Scan(ring.WithAfter(lastSeq), ring.WithCursor(&c1)) {
+			if err != nil {
+				t.Fatalf("poll 1: %s", err)
+			}
+			if len(poll1) == 0 {
+				lastSeq = c1.Seq
+			}
+			poll1 = append(poll1, rec.ID)
+		}
+		if lastSeq != 10 || len(poll1) != 10 {
+			t.Fatalf("poll 1: want lastSeq=10 len=10; got lastSeq=%d len=%d", lastSeq, len(poll1))
+		}
+
+		for i := int64(11); i <= 13; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		var poll2 []int64
+		var c2 ring.Cursor
+		for rec, err := range db.Scan(ring.WithAfter(lastSeq), ring.WithCursor(&c2)) {
+			if err != nil {
+				t.Fatalf("poll 2: %s", err)
+			}
+			if len(poll2) == 0 {
+				lastSeq = c2.Seq
+			}
+			poll2 = append(poll2, rec.ID)
+		}
+		wantPoll2 := []int64{13, 12, 11}
+		if len(poll2) != len(wantPoll2) || lastSeq != 13 {
+			t.Fatalf("poll 2: want %v lastSeq=13; got %v lastSeq=%d", wantPoll2, poll2, lastSeq)
+		}
+		for i := range wantPoll2 {
+			if poll2[i] != wantPoll2[i] {
+				t.Fatalf("poll 2: want %v; got %v", wantPoll2, poll2)
+			}
+		}
+
+		// Evicting after+1 between paginated pages yields ErrLapped immediately and preserves cursor.
+		db2, err := ring.Open[item](path.Join(t.TempDir(), "after_cursor_lap.db"), ring.Records(8))
+		if err != nil {
+			t.Fatalf("open db2: %s", err)
+		}
+		defer db2.Close()
+
+		for i := int64(1); i <= 10; i++ {
+			if err := db2.Append(item{ID: i}); err != nil {
+				t.Fatalf("append db2 %d: %s", i, err)
+			}
+		}
+		// Retained: 3..10. Scan after=3 with limit=2 -> yields 10, 9; cur.Seq = 9.
+		var cur2 ring.Cursor
+		var p1 []int64
+		for rec, err := range db2.Scan(ring.WithAfter(3), ring.WithLimit(2), ring.WithCursor(&cur2)) {
+			if err != nil {
+				t.Fatalf("db2 page 1: %s", err)
+			}
+			p1 = append(p1, rec.ID)
+		}
+		if len(p1) != 2 || p1[0] != 10 || p1[1] != 9 || cur2.Seq != 9 {
+			t.Fatalf("db2 page 1: want [10 9] cur=9; got %v cur=%d", p1, cur2.Seq)
+		}
+		// Append 2 more (11, 12) -> retained becomes 5..12, evicting seq 4 (after+1).
+		for i := int64(11); i <= 12; i++ {
+			if err := db2.Append(item{ID: i}); err != nil {
+				t.Fatalf("append db2 %d: %s", i, err)
+			}
+		}
+		var lapped bool
+		var p2Count int
+		for _, err := range db2.Scan(ring.WithAfter(3), ring.WithLimit(2), ring.WithCursor(&cur2)) {
+			if errors.Is(err, ring.ErrLapped) {
+				lapped = true
+				continue
+			}
+			if err != nil {
+				t.Fatalf("db2 page 2 unexpected err: %s", err)
+			}
+			p2Count++
+		}
+		if !lapped || p2Count != 0 {
+			t.Fatalf("db2 page 2: want lapped=true count=0; got lapped=%v count=%d", lapped, p2Count)
+		}
+		if cur2.Seq != 9 {
+			t.Fatalf("db2 page 2: want cursor unchanged at 9; got %d", cur2.Seq)
+		}
+	})
+
+	t.Run("closed db yields ErrClosed", func(t *testing.T) {
+		db, err := ring.Open[item](path.Join(t.TempDir(), "after_closed.db"), ring.Records(16))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		if err := db.Append(item{ID: 1}); err != nil {
+			t.Fatalf("append: %s", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close: %s", err)
+		}
+		var sawClosed bool
+		for _, err := range db.Scan(ring.WithAfter(1)) {
+			if errors.Is(err, ring.ErrClosed) {
+				sawClosed = true
+			} else {
+				t.Fatalf("want ErrClosed; got %v", err)
+			}
+		}
+		if !sawClosed {
+			t.Fatalf("expected ErrClosed on Scan(WithAfter(1))")
 		}
 	})
 }

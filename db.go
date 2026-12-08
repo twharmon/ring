@@ -42,6 +42,7 @@ type scanConfig struct {
 	cursor *Cursor
 	limit  int
 	hasLim bool
+	after  uint64
 }
 
 type scanOptionKind uint8
@@ -50,12 +51,14 @@ const (
 	scanOptNone scanOptionKind = iota
 	scanOptCursor
 	scanOptLimit
+	scanOptAfter
 )
 
 type scanOption struct {
 	kind   scanOptionKind
 	cursor *Cursor
 	limit  int
+	after  uint64
 }
 
 func WithCursor(c *Cursor) scanOption {
@@ -64,6 +67,14 @@ func WithCursor(c *Cursor) scanOption {
 
 func WithLimit(n int) scanOption {
 	return scanOption{kind: scanOptLimit, limit: n}
+}
+
+// WithAfter restricts a scan to records appended with a sequence number
+// strictly greater than seq. A value of 0 imposes no lower bound.
+// If any record after seq has been overwritten before or during the scan,
+// Scan yields ErrLapped.
+func WithAfter(seq uint64) scanOption {
+	return scanOption{kind: scanOptAfter, after: seq}
 }
 
 type openConfig struct {
@@ -286,16 +297,18 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 		case scanOptLimit:
 			cfg.limit = opt.limit
 			cfg.hasLim = true
+		case scanOptAfter:
+			cfg.after = opt.after
 		}
 	}
 	var zero T
 	var buf [scanChunkSize]record[T]
 
 	var (
-		initialized   bool
-		nextSeq       uint64
-		initialOldest uint64
-		remaining     int
+		initialized bool
+		nextSeq     uint64
+		minSeq      uint64
+		remaining   int
 	)
 	if cfg.hasLim {
 		remaining = cfg.limit
@@ -317,7 +330,6 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 
 		if !initialized {
 			initialized = true
-			initialOldest = currentOldest
 			if cfg.hasLim && remaining <= 0 {
 				db.mu.Unlock()
 				return
@@ -331,15 +343,25 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 			} else {
 				nextSeq = headSeq
 			}
+			if cfg.after > 0 {
+				if nextSeq <= cfg.after {
+					db.mu.Unlock()
+					return
+				}
+				minSeq = cfg.after + 1
+			} else {
+				minSeq = currentOldest
+			}
 		}
 
-		if nextSeq < currentOldest {
+		if nextSeq < currentOldest || (cfg.after > 0 && minSeq < currentOldest) {
 			db.mu.Unlock()
 			yield(zero, ErrLapped)
 			return
 		}
 
-		avail := nextSeq - currentOldest + 1
+		floor := max(currentOldest, minSeq)
+		avail := nextSeq - floor + 1
 		n := min(uint64(scanChunkSize), avail)
 		if cfg.hasLim && uint64(remaining) < n {
 			n = uint64(remaining)
@@ -375,7 +397,7 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 				return
 			}
 		}
-		if nextSeq < initialOldest {
+		if nextSeq < minSeq {
 			return
 		}
 	}
