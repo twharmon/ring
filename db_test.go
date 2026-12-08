@@ -476,6 +476,105 @@ func TestRecoverAndScan(t *testing.T) {
 	}
 }
 
+func TestRecoverBoundaries(t *testing.T) {
+	cases := []struct {
+		name     string
+		capacity int64
+		appends  int64
+	}{
+		{name: "cap1_empty", capacity: 1, appends: 0},
+		{name: "cap1_full", capacity: 1, appends: 1},
+		{name: "cap1_wrapped_once", capacity: 1, appends: 2},
+		{name: "cap1_wrapped_multi", capacity: 1, appends: 5},
+		{name: "cap8_empty", capacity: 8, appends: 0},
+		{name: "cap8_single", capacity: 8, appends: 1},
+		{name: "cap8_partial", capacity: 8, appends: 5},
+		{name: "cap8_exact_full", capacity: 8, appends: 8},
+		{name: "cap8_wrapped_by_1", capacity: 8, appends: 9},
+		{name: "cap8_wrapped_mid", capacity: 8, appends: 13},
+		{name: "cap8_exact_double", capacity: 8, appends: 16},
+		{name: "cap8_double_wrapped", capacity: 8, appends: 17},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := path.Join(t.TempDir(), tc.name+".db")
+			db, err := ring.Open[item](p, ring.Records(tc.capacity))
+			if err != nil {
+				t.Fatalf("open 1: %s", err)
+			}
+			for i := int64(1); i <= tc.appends; i++ {
+				if err := db.Append(item{ID: i}); err != nil {
+					t.Fatalf("append %d: %s", i, err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close 1: %s", err)
+			}
+
+			db, err = ring.Open[item](p, ring.Records(tc.capacity))
+			if err != nil {
+				t.Fatalf("open 2: %s", err)
+			}
+
+			wantCount := min(tc.appends, tc.capacity)
+			var got []int64
+			for rec, err := range db.Scan() {
+				if err != nil {
+					t.Fatalf("scan after reopen: %s", err)
+				}
+				got = append(got, rec.ID)
+			}
+			if int64(len(got)) != wantCount {
+				t.Fatalf("after reopen: want %d records; got %d (%v)", wantCount, len(got), got)
+			}
+			for i, id := range got {
+				want := tc.appends - int64(i)
+				if id != want {
+					t.Fatalf("after reopen idx %d: want %d; got %d", i, want, id)
+				}
+			}
+
+			// Append more records after reopen and verify sequence continuity and cursor placement.
+			const extra = int64(3)
+			for i := int64(1); i <= extra; i++ {
+				if err := db.Append(item{ID: tc.appends + i}); err != nil {
+					t.Fatalf("append after reopen %d: %s", i, err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close 2: %s", err)
+			}
+
+			// Reopen a second time to verify the post-recovery appends also persisted cleanly.
+			db, err = ring.Open[item](p, ring.Records(tc.capacity))
+			if err != nil {
+				t.Fatalf("open 3: %s", err)
+			}
+			defer db.Close()
+
+			total := tc.appends + extra
+			wantTotalCount := min(total, tc.capacity)
+			var gotAfter []int64
+			for rec, err := range db.Scan() {
+				if err != nil {
+					t.Fatalf("scan after 2nd reopen: %s", err)
+				}
+				gotAfter = append(gotAfter, rec.ID)
+			}
+			if int64(len(gotAfter)) != wantTotalCount {
+				t.Fatalf("after 2nd reopen: want %d records; got %d (%v)", wantTotalCount, len(gotAfter), gotAfter)
+			}
+			for i, id := range gotAfter {
+				want := total - int64(i)
+				if id != want {
+					t.Fatalf("after 2nd reopen idx %d: want %d; got %d", i, want, id)
+				}
+			}
+		})
+	}
+}
+
 func TestConcurrentAppendAndScan(t *testing.T) {
 	db, err := ring.Open[item](path.Join(t.TempDir(), "concurrent.db"), ring.Records(512))
 	if err != nil {

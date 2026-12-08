@@ -447,13 +447,21 @@ func (db *DB[T]) validateHeader() error {
 }
 
 func (db *DB[T]) recover() {
-	for i := int64(0); i < db.recordCount; i++ {
-		if db.records[i].seq > db.seq {
-			db.seq = db.records[i].seq
-			db.cursor = i + 1
+	first := db.records[0].seq
+	if first == 0 {
+		db.seq = 1
+		db.cursor = 0
+		return
+	}
+	lo, hi := int64(1), db.recordCount
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if db.records[mid].seq > first {
+			lo = mid + 1
 		} else {
-			break
+			hi = mid
 		}
 	}
-	db.seq++
+	db.cursor = lo
+	db.seq = db.records[lo-1].seq + 1
 }
