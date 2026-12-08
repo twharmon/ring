@@ -1918,3 +1918,187 @@ func TestScanAfter(t *testing.T) {
 		}
 	})
 }
+
+func TestBounds(t *testing.T) {
+	t.Run("empty, unwrapped, exact full, wrapped, and closed", func(t *testing.T) {
+		p := path.Join(t.TempDir(), "bounds.db")
+		db, err := ring.Open[item](p, ring.Records(5))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+
+		if oldest, newest := db.Bounds(); oldest != 0 || newest != 0 {
+			t.Fatalf("empty: want (0, 0); got (%d, %d)", oldest, newest)
+		}
+
+		if err := db.Append(item{ID: 1}); err != nil {
+			t.Fatalf("append 1: %s", err)
+		}
+		if oldest, newest := db.Bounds(); oldest != 1 || newest != 1 {
+			t.Fatalf("single: want (1, 1); got (%d, %d)", oldest, newest)
+		}
+
+		for i := int64(2); i <= 3; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		if oldest, newest := db.Bounds(); oldest != 1 || newest != 3 {
+			t.Fatalf("partial: want (1, 3); got (%d, %d)", oldest, newest)
+		}
+
+		for i := int64(4); i <= 5; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		if oldest, newest := db.Bounds(); oldest != 1 || newest != 5 {
+			t.Fatalf("exact full: want (1, 5); got (%d, %d)", oldest, newest)
+		}
+
+		for i := int64(6); i <= 12; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		if oldest, newest := db.Bounds(); oldest != 8 || newest != 12 {
+			t.Fatalf("wrapped: want (8, 12); got (%d, %d)", oldest, newest)
+		}
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("close: %s", err)
+		}
+		if oldest, newest := db.Bounds(); oldest != 0 || newest != 0 {
+			t.Fatalf("closed: want (0, 0); got (%d, %d)", oldest, newest)
+		}
+
+		// Reopen recovers identical Bounds().
+		db2, err := ring.Open[item](p, ring.Records(5))
+		if err != nil {
+			t.Fatalf("reopen: %s", err)
+		}
+		defer db2.Close()
+		if oldest, newest := db2.Bounds(); oldest != 8 || newest != 12 {
+			t.Fatalf("reopen: want (8, 12); got (%d, %d)", oldest, newest)
+		}
+	})
+
+	t.Run("capacity 1", func(t *testing.T) {
+		db, err := ring.Open[item](path.Join(t.TempDir(), "bounds_cap1.db"), ring.Records(1))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		if oldest, newest := db.Bounds(); oldest != 0 || newest != 0 {
+			t.Fatalf("empty: want (0, 0); got (%d, %d)", oldest, newest)
+		}
+		for i := uint64(1); i <= 4; i++ {
+			if err := db.Append(item{ID: int64(i)}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+			if oldest, newest := db.Bounds(); oldest != i || newest != i {
+				t.Fatalf("after %d appends: want (%d, %d); got (%d, %d)", i, i, i, oldest, newest)
+			}
+		}
+	})
+
+	t.Run("bytes capacity reflects retained range and count", func(t *testing.T) {
+		// header is 8 bytes; record[item] is 16 bytes -> 175 bytes fits 10 records.
+		db, err := ring.Open[item](path.Join(t.TempDir(), "bounds_bytes.db"), ring.Bytes(175))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		for i := int64(1); i <= 7; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		oldest, newest := db.Bounds()
+		if oldest != 1 || newest != 7 || newest-oldest+1 != 7 {
+			t.Fatalf("unwrapped: want (1, 7) count=7; got (%d, %d) count=%d", oldest, newest, newest-oldest+1)
+		}
+
+		for i := int64(8); i <= 25; i++ {
+			if err := db.Append(item{ID: i}); err != nil {
+				t.Fatalf("append %d: %s", i, err)
+			}
+		}
+		oldest, newest = db.Bounds()
+		if oldest != 16 || newest != 25 || newest-oldest+1 != 10 {
+			t.Fatalf("wrapped: want (16, 25) count=10; got (%d, %d) count=%d", oldest, newest, newest-oldest+1)
+		}
+	})
+
+	t.Run("concurrent append and bounds", func(t *testing.T) {
+		const capacity = 64
+		db, err := ring.Open[item](path.Join(t.TempDir(), "bounds_concurrent.db"), ring.Records(capacity))
+		if err != nil {
+			t.Fatalf("open: %s", err)
+		}
+		defer db.Close()
+
+		const writers = 2
+		const writesPerWriter = 500
+		var wg sync.WaitGroup
+		done := make(chan struct{})
+
+		for range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := int64(1); i <= writesPerWriter; i++ {
+					if err := db.Append(item{ID: i}); err != nil {
+						t.Errorf("append: %s", err)
+						return
+					}
+				}
+			}()
+		}
+
+		var readerWG sync.WaitGroup
+		for range 2 {
+			readerWG.Add(1)
+			go func() {
+				defer readerWG.Done()
+				var prevOldest, prevNewest uint64
+				for {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					oldest, newest := db.Bounds()
+					if oldest == 0 && newest == 0 {
+						continue
+					}
+					if oldest < 1 || oldest > newest {
+						t.Errorf("invalid bounds: (%d, %d)", oldest, newest)
+						return
+					}
+					if newest-oldest+1 > capacity {
+						t.Errorf("retained count exceeds capacity: (%d, %d)", oldest, newest)
+						return
+					}
+					if oldest < prevOldest || newest < prevNewest {
+						t.Errorf("bounds regressed: prev=(%d, %d) cur=(%d, %d)", prevOldest, prevNewest, oldest, newest)
+						return
+					}
+					prevOldest, prevNewest = oldest, newest
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(done)
+		readerWG.Wait()
+
+		oldest, newest := db.Bounds()
+		wantTotal := uint64(writers * writesPerWriter)
+		if oldest != wantTotal-capacity+1 || newest != wantTotal {
+			t.Fatalf("final bounds: want (%d, %d); got (%d, %d)", wantTotal-capacity+1, wantTotal, oldest, newest)
+		}
+	})
+}

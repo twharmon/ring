@@ -281,6 +281,20 @@ func (db *DB[T]) oldestSeqLocked(headSeq uint64) uint64 {
 	return 1
 }
 
+// Bounds returns the oldest and newest sequence numbers currently retained in
+// the ring, or (0, 0) if the database is empty or closed.
+func (db *DB[T]) Bounds() (oldest, newest uint64) {
+	db.mu.Lock()
+	if db.records == nil || db.seq <= 1 {
+		db.mu.Unlock()
+		return 0, 0
+	}
+	newest = db.seq - 1
+	oldest = db.oldestSeqLocked(newest)
+	db.mu.Unlock()
+	return oldest, newest
+}
+
 // Scan iterates over records from newest to oldest.
 func (db *DB[T]) Scan(opts ...scanOption) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
