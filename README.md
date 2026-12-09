@@ -66,9 +66,9 @@ func main() {
 - Fixed-width integers: `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`
 - Floats: `float32`, `float64`
 - Durations: `time.Duration`
-- Fixed-capacity strings: `ring.Str32`, `ring.Str64`, `ring.Str128`, `ring.Str256`
+- Fixed-capacity strings: `ring.Str32`, `ring.Str64`, `ring.Str128`, `ring.Str256`, `ring.Str512`, `ring.Str1024`
 
-Use `ring.MakeStr32`, `ring.MakeStr64`, `ring.MakeStr128`, and `ring.MakeStr256` to construct string fields; inputs longer than the string's capacity (31, 63, 127, and 255 bytes respectively) are silently truncated. Each string type provides `.String()` and `.Equal(s)`.
+Use `ring.MakeStr32`, `ring.MakeStr64`, `ring.MakeStr128`, `ring.MakeStr256`, `ring.MakeStr512`, and `ring.MakeStr1024` to construct string fields; inputs longer than the string's capacity (31, 63, 127, 255, 510, and 1022 bytes respectively) are silently truncated. Each string type provides `.String()` and `.Equal(s)`.
 
 Represent unsupported types with supported primitives — for example, store timestamps as `int64` Unix nanoseconds and booleans or enums as `uint8`.
 

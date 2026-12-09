@@ -144,3 +144,61 @@ func (s Str256) Equal(target string) bool {
 	}
 	return true
 }
+
+type Str512 struct {
+	len  uint16
+	data [510]byte
+}
+
+func MakeStr512(s string) Str512 {
+	var out Str512
+	n := min(len(s), len(out.data))
+	out.len = uint16(n)
+	copy(out.data[:n], s[:n])
+	return out
+}
+
+func (s Str512) String() string {
+	return string(s.data[:s.len])
+}
+
+func (s Str512) Equal(target string) bool {
+	if int(s.len) != len(target) {
+		return false
+	}
+	for i := range int(s.len) {
+		if s.data[i] != target[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type Str1024 struct {
+	len  uint16
+	data [1022]byte
+}
+
+func MakeStr1024(s string) Str1024 {
+	var out Str1024
+	n := min(len(s), len(out.data))
+	out.len = uint16(n)
+	copy(out.data[:n], s[:n])
+	return out
+}
+
+func (s Str1024) String() string {
+	return string(s.data[:s.len])
+}
+
+func (s Str1024) Equal(target string) bool {
+	if int(s.len) != len(target) {
+		return false
+	}
+	for i := range int(s.len) {
+		if s.data[i] != target[i] {
+			return false
+		}
+	}
+	return true
+}

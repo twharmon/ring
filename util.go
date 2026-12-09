@@ -29,7 +29,7 @@ func validate[T any]() (int64, uint32, error) {
 			hash.Write([]byte(sf.Type.Kind().String()))
 		default:
 			switch sf.Type {
-			case reflect.TypeFor[time.Duration](), reflect.TypeFor[Str32](), reflect.TypeFor[Str64](), reflect.TypeFor[Str128](), reflect.TypeFor[Str256]():
+			case reflect.TypeFor[time.Duration](), reflect.TypeFor[Str32](), reflect.TypeFor[Str64](), reflect.TypeFor[Str128](), reflect.TypeFor[Str256](), reflect.TypeFor[Str512](), reflect.TypeFor[Str1024]():
 				hash.Write([]byte(sf.Type.String()))
 			default:
 				return 0, 0, fmt.Errorf("invalid type %s", sf.Type.String())
