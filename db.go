@@ -1,6 +1,7 @@
 package ring
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,49 +33,47 @@ type DB[T any] struct {
 	data           []byte
 	records        []record[T]
 	header         *header
+	notify         chan struct{}
 }
 
 type Cursor struct {
 	Seq uint64
 }
 
-type scanConfig struct {
-	cursor *Cursor
-	limit  int
-	hasLim bool
-	after  uint64
-}
-
-type scanOptionKind uint8
+type readOptionKind uint8
 
 const (
-	scanOptNone scanOptionKind = iota
-	scanOptCursor
-	scanOptLimit
-	scanOptAfter
+	readOptNone readOptionKind = iota
+	readOptFrom
+	readOptLimit
+	readOptForward
+	readOptLast
 )
 
-type scanOption struct {
-	kind   scanOptionKind
+type ReadOption struct {
+	kind   readOptionKind
 	cursor *Cursor
 	limit  int
-	after  uint64
+	last   int
 }
 
-func WithCursor(c *Cursor) scanOption {
-	return scanOption{kind: scanOptCursor, cursor: c}
+func From(c *Cursor) ReadOption {
+	return ReadOption{kind: readOptFrom, cursor: c}
 }
 
-func WithLimit(n int) scanOption {
-	return scanOption{kind: scanOptLimit, limit: n}
+func Limit(n int) ReadOption {
+	return ReadOption{kind: readOptLimit, limit: n}
 }
 
-// WithAfter restricts a scan to records appended with a sequence number
-// strictly greater than seq. A value of 0 imposes no lower bound.
-// If any record after seq has been overwritten before or during the scan,
-// Scan yields ErrLapped.
-func WithAfter(seq uint64) scanOption {
-	return scanOption{kind: scanOptAfter, after: seq}
+// Forward configures Scan to iterate from oldest to newest instead of newest to oldest.
+func Forward() ReadOption {
+	return ReadOption{kind: readOptForward}
+}
+
+// Last configures Tail to start by yielding up to the last n retained records
+// before streaming future appends, unless a non-zero Cursor is provided via From.
+func Last(n int) ReadOption {
+	return ReadOption{kind: readOptLast, last: n}
 }
 
 type openConfig struct {
@@ -83,10 +82,10 @@ type openConfig struct {
 
 type OpenOption func(*openConfig)
 
-// WithOverwrite truncates and reinitializes an existing file if its header is
+// Overwrite truncates and reinitializes an existing file if its header is
 // invalid (wrong magic, truncated, or mismatched record type hash) or its size
 // does not match the requested capacity.
-func WithOverwrite() OpenOption {
+func Overwrite() OpenOption {
 	return func(cfg *openConfig) {
 		cfg.overwrite = true
 	}
@@ -255,6 +254,13 @@ func Open[T any](path string, cap Capacity, opts ...OpenOption) (*DB[T], error) 
 	return db, nil
 }
 
+func (db *DB[T]) notifyLocked() {
+	if db.notify != nil {
+		close(db.notify)
+		db.notify = nil
+	}
+}
+
 func (db *DB[T]) Append(v T) error {
 	db.mu.Lock()
 	if db.records == nil {
@@ -270,6 +276,7 @@ func (db *DB[T]) Append(v T) error {
 	}
 	db.seq++
 	db.cursor++
+	db.notifyLocked()
 	db.mu.Unlock()
 	return nil
 }
@@ -281,47 +288,48 @@ func (db *DB[T]) oldestSeqLocked(headSeq uint64) uint64 {
 	return 1
 }
 
-// Bounds returns the oldest and newest sequence numbers currently retained in
-// the ring, or (0, 0) if the database is empty or closed.
-func (db *DB[T]) Bounds() (oldest, newest uint64) {
-	db.mu.Lock()
-	if db.records == nil || db.seq <= 1 {
-		db.mu.Unlock()
-		return 0, 0
-	}
-	newest = db.seq - 1
-	oldest = db.oldestSeqLocked(newest)
-	db.mu.Unlock()
-	return oldest, newest
+type scanConfig struct {
+	cursor  *Cursor
+	limit   int
+	hasLim  bool
+	forward bool
 }
 
-// Scan iterates over records from newest to oldest.
-func (db *DB[T]) Scan(opts ...scanOption) iter.Seq2[T, error] {
+// Scan iterates over retained records from newest to oldest, or from oldest to
+// newest when Forward() is provided.
+func (db *DB[T]) Scan(opts ...ReadOption) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		db.scan(opts, yield)
 	}
 }
 
-func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
+func (db *DB[T]) scan(opts []ReadOption, yield func(T, error) bool) {
 	var cfg scanConfig
 	for _, opt := range opts {
 		switch opt.kind {
-		case scanOptCursor:
+		case readOptFrom:
 			cfg.cursor = opt.cursor
-		case scanOptLimit:
+		case readOptLimit:
 			cfg.limit = opt.limit
 			cfg.hasLim = true
-		case scanOptAfter:
-			cfg.after = opt.after
+		case readOptForward:
+			cfg.forward = true
 		}
 	}
+	if cfg.forward {
+		db.scanForward(cfg, yield)
+	} else {
+		db.scanBackward(cfg, yield)
+	}
+}
+
+func (db *DB[T]) scanBackward(cfg scanConfig, yield func(T, error) bool) {
 	var zero T
 	var buf [scanChunkSize]record[T]
 
 	var (
 		initialized bool
 		nextSeq     uint64
-		minSeq      uint64
 		remaining   int
 	)
 	if cfg.hasLim {
@@ -335,6 +343,10 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 			yield(zero, ErrClosed)
 			return
 		}
+		if cfg.hasLim && remaining <= 0 {
+			db.mu.Unlock()
+			return
+		}
 		headSeq := db.seq - 1
 		if headSeq == 0 {
 			db.mu.Unlock()
@@ -344,10 +356,6 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 
 		if !initialized {
 			initialized = true
-			if cfg.hasLim && remaining <= 0 {
-				db.mu.Unlock()
-				return
-			}
 			if cfg.cursor != nil && cfg.cursor.Seq > 0 {
 				if cfg.cursor.Seq == 1 {
 					db.mu.Unlock()
@@ -357,25 +365,15 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 			} else {
 				nextSeq = headSeq
 			}
-			if cfg.after > 0 {
-				if nextSeq <= cfg.after {
-					db.mu.Unlock()
-					return
-				}
-				minSeq = cfg.after + 1
-			} else {
-				minSeq = currentOldest
-			}
 		}
 
-		if nextSeq < currentOldest || (cfg.after > 0 && minSeq < currentOldest) {
+		if nextSeq < currentOldest {
 			db.mu.Unlock()
 			yield(zero, ErrLapped)
 			return
 		}
 
-		floor := max(currentOldest, minSeq)
-		avail := nextSeq - floor + 1
+		avail := nextSeq - currentOldest + 1
 		n := min(uint64(scanChunkSize), avail)
 		if cfg.hasLim && uint64(remaining) < n {
 			n = uint64(remaining)
@@ -404,20 +402,262 @@ func (db *DB[T]) scan(opts []scanOption, yield func(T, error) bool) {
 			}
 		}
 
-		nextSeq -= n
 		if cfg.hasLim {
 			remaining -= int(n)
 			if remaining <= 0 {
 				return
 			}
 		}
-		if nextSeq < minSeq {
+		if n == avail {
 			return
+		}
+		nextSeq -= n
+	}
+}
+
+func (db *DB[T]) scanForward(cfg scanConfig, yield func(T, error) bool) {
+	var zero T
+	var buf [scanChunkSize]record[T]
+
+	var (
+		initialized bool
+		nextSeq     uint64
+		maxSeq      uint64
+		remaining   int
+	)
+	if cfg.hasLim {
+		remaining = cfg.limit
+	}
+
+	for {
+		db.mu.Lock()
+		if db.records == nil {
+			db.mu.Unlock()
+			yield(zero, ErrClosed)
+			return
+		}
+		if cfg.hasLim && remaining <= 0 {
+			db.mu.Unlock()
+			return
+		}
+		headSeq := db.seq - 1
+		if headSeq == 0 {
+			db.mu.Unlock()
+			return
+		}
+		currentOldest := db.oldestSeqLocked(headSeq)
+
+		if !initialized {
+			initialized = true
+			maxSeq = headSeq
+			if cfg.cursor != nil && cfg.cursor.Seq > 0 {
+				if cfg.cursor.Seq >= maxSeq {
+					db.mu.Unlock()
+					return
+				}
+				nextSeq = cfg.cursor.Seq + 1
+			} else {
+				nextSeq = currentOldest
+			}
+		}
+
+		if nextSeq < currentOldest {
+			db.mu.Unlock()
+			yield(zero, ErrLapped)
+			return
+		}
+
+		avail := maxSeq - nextSeq + 1
+		n := min(uint64(scanChunkSize), avail)
+		if cfg.hasLim && uint64(remaining) < n {
+			n = uint64(remaining)
+		}
+
+		delta := headSeq - nextSeq
+		idx := (db.cursor - 1) - int64(delta)
+		if idx < 0 {
+			idx += db.recordCount
+		}
+		for i := range int(n) {
+			buf[i] = db.records[idx]
+			idx++
+			if idx == db.recordCount {
+				idx = 0
+			}
+		}
+		db.mu.Unlock()
+
+		for i := range int(n) {
+			if cfg.cursor != nil {
+				cfg.cursor.Seq = buf[i].seq
+			}
+			if !yield(buf[i].val, nil) {
+				return
+			}
+		}
+
+		if cfg.hasLim {
+			remaining -= int(n)
+			if remaining <= 0 {
+				return
+			}
+		}
+		if n == avail {
+			return
+		}
+		nextSeq += n
+	}
+}
+
+type tailConfig struct {
+	cursor *Cursor
+	limit  int
+	hasLim bool
+	last   int
+}
+
+// Tail iterates over records from oldest to newest, blocking for new appends
+// until ctx is canceled, the limit is reached, or an error occurs.
+func (db *DB[T]) Tail(ctx context.Context, opts ...ReadOption) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		db.tail(ctx, opts, yield)
+	}
+}
+
+func (db *DB[T]) tail(ctx context.Context, opts []ReadOption, yield func(T, error) bool) {
+	var cfg tailConfig
+	for _, opt := range opts {
+		switch opt.kind {
+		case readOptFrom:
+			cfg.cursor = opt.cursor
+		case readOptLimit:
+			cfg.limit = opt.limit
+			cfg.hasLim = true
+		case readOptLast:
+			cfg.last = opt.last
+		}
+	}
+	var zero T
+	var buf [scanChunkSize]record[T]
+
+	var (
+		initialized bool
+		waitForever bool
+		nextSeq     uint64
+		remaining   int
+	)
+	if cfg.hasLim {
+		remaining = cfg.limit
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		db.mu.Lock()
+		if db.records == nil {
+			db.mu.Unlock()
+			yield(zero, ErrClosed)
+			return
+		}
+		if cfg.hasLim && remaining <= 0 {
+			db.mu.Unlock()
+			return
+		}
+
+		headSeq := db.seq - 1
+		if !initialized {
+			initialized = true
+			if cfg.cursor != nil && cfg.cursor.Seq > 0 {
+				if cfg.cursor.Seq == math.MaxUint64 {
+					waitForever = true
+				} else {
+					nextSeq = cfg.cursor.Seq + 1
+				}
+			} else if cfg.last > 0 {
+				if headSeq == 0 {
+					nextSeq = 1
+				} else {
+					currentOldest := db.oldestSeqLocked(headSeq)
+					retained := headSeq - currentOldest + 1
+					if uint64(cfg.last) >= retained {
+						nextSeq = currentOldest
+					} else {
+						nextSeq = headSeq - uint64(cfg.last) + 1
+					}
+				}
+			} else {
+				nextSeq = headSeq + 1
+			}
+		}
+
+		if waitForever || headSeq == 0 || nextSeq > headSeq {
+			if db.notify == nil {
+				db.notify = make(chan struct{})
+			}
+			ch := db.notify
+			db.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+
+		currentOldest := db.oldestSeqLocked(headSeq)
+		if nextSeq < currentOldest {
+			db.mu.Unlock()
+			yield(zero, ErrLapped)
+			return
+		}
+
+		avail := headSeq - nextSeq + 1
+		n := min(uint64(scanChunkSize), avail)
+		if cfg.hasLim && uint64(remaining) < n {
+			n = uint64(remaining)
+		}
+
+		delta := headSeq - nextSeq
+		idx := (db.cursor - 1) - int64(delta)
+		if idx < 0 {
+			idx += db.recordCount
+		}
+		for i := range int(n) {
+			buf[i] = db.records[idx]
+			idx++
+			if idx == db.recordCount {
+				idx = 0
+			}
+		}
+		db.mu.Unlock()
+
+		for i := range int(n) {
+			if cfg.cursor != nil {
+				cfg.cursor.Seq = buf[i].seq
+			}
+			if !yield(buf[i].val, nil) {
+				return
+			}
+		}
+
+		if cfg.hasLim {
+			remaining -= int(n)
+			if remaining <= 0 {
+				return
+			}
+		}
+		if nextSeq > math.MaxUint64-n {
+			waitForever = true
+		} else {
+			nextSeq += n
 		}
 	}
 }
 
 func (db *DB[T]) closeLocked(remove bool) error {
+	db.notifyLocked()
 	var munmapErr, removeErr, closeErr error
 	if db.data != nil {
 		munmapErr = syscall.Munmap(db.data)

@@ -48,7 +48,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	for rec, err := range db.Scan(ring.WithLimit(10)) {
+	for rec, err := range db.Scan(ring.Limit(10)) {
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -82,23 +82,23 @@ db, err := ring.Open[RequestLog]("requests.db", ring.Records(10_000))
 db, err := ring.Open[RequestLog]("requests.db", ring.Bytes(16 << 20))
 ```
 
-Reopening an existing file requires the same struct layout and capacity. If either changed (or the file is invalid), `Open` returns an error unless you pass `ring.WithOverwrite()`, which truncates and reinitializes the file:
+Reopening an existing file requires the same struct layout and capacity. If either changed (or the file is invalid), `Open` returns an error unless you pass `ring.Overwrite()`, which truncates and reinitializes the file:
 
 ```go
-db, err := ring.Open[RequestLog]("requests.db", ring.Records(10_000), ring.WithOverwrite())
+db, err := ring.Open[RequestLog]("requests.db", ring.Records(10_000), ring.Overwrite())
 ```
 
 Call `db.Close()` when finished, or `db.Destroy()` to close the database and delete its file from disk.
 
 ### Scanning & Pagination
 
-`db.Scan` iterates over retained records from newest to oldest. Use `ring.WithLimit(n)` to cap the number of records yielded, and `ring.WithCursor(&cur)` to paginate backward across multiple `Scan` calls:
+`db.Scan` iterates over retained records from newest to oldest by default (pass `ring.Forward()` to iterate oldest to newest). Use `ring.Limit(n)` to cap the number of records yielded, and `ring.From(&cur)` to paginate across multiple `Scan` calls:
 
 ```go
 var cur ring.Cursor
 
 // First page of 25 newest records
-for rec, err := range db.Scan(ring.WithLimit(25), ring.WithCursor(&cur)) {
+for rec, err := range db.Scan(ring.Limit(25), ring.From(&cur)) {
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -106,7 +106,7 @@ for rec, err := range db.Scan(ring.WithLimit(25), ring.WithCursor(&cur)) {
 }
 
 // Next older page; unaffected if new records are appended in between
-for rec, err := range db.Scan(ring.WithLimit(25), ring.WithCursor(&cur)) {
+for rec, err := range db.Scan(ring.Limit(25), ring.From(&cur)) {
 	if errors.Is(err, ring.ErrLapped) {
 		// Older records were overwritten past the cursor before this page could be read
 		break
@@ -118,17 +118,20 @@ for rec, err := range db.Scan(ring.WithLimit(25), ring.WithCursor(&cur)) {
 }
 ```
 
-### Reading New Records (`Bounds` + `WithAfter`)
+### Live Tailing (`Tail`)
 
-To poll or resume from a checkpoint without re-reading older records, capture `newest` from `db.Bounds()` and pass `ring.WithAfter(lastSeq)` to `Scan`. Results are still yielded newest-to-oldest, stopping once sequence numbers reach `lastSeq`:
+`db.Tail(ctx, ...)` streams records from oldest to newest, blocking for new appends until `ctx` is canceled, `ring.Limit(n)` is reached, or an error occurs. By default it starts from future appends; pass `ring.Last(n)` to replay the last `n` retained records first with no gap before live writes, and `ring.From(&cur)` to track or resume from a checkpoint:
 
 ```go
-_, lastSeq := db.Bounds()
+var cur ring.Cursor
 
-// Later, after more appends:
-for rec, err := range db.Scan(ring.WithAfter(lastSeq)) {
+// Start by replaying up to the last 10 records (or resume from cur if non-zero),
+// then continue streaming new appends until ctx is canceled.
+for rec, err := range db.Tail(ctx, ring.Last(10), ring.From(&cur)) {
 	if errors.Is(err, ring.ErrLapped) {
-		// At least one record after lastSeq was overwritten before or during the scan
+		// Records after cur.Seq were overwritten before they could be read;
+		// reset cur = ring.Cursor{} to resume from Last(10) (or live head without Last).
+		cur = ring.Cursor{}
 		break
 	}
 	if err != nil {
@@ -136,14 +139,13 @@ for rec, err := range db.Scan(ring.WithAfter(lastSeq)) {
 	}
 	_ = rec
 }
-_, lastSeq = db.Bounds()
 ```
 
 ### Concurrency & Errors
 
-- **Single process, many goroutines:** `Append`, `Scan`, `Bounds`, `Close`, and `Destroy` are safe for concurrent use across goroutines within a single process.
+- **Single process, many goroutines:** `Append`, `Scan`, `Tail`, `Close`, and `Destroy` are safe for concurrent use across goroutines within a single process.
 - **Exclusive file lock:** `Open` takes a non-blocking exclusive lock (`flock`). Opening a database that is already open in the same or another process fails with `ring.ErrLocked`.
 - **Sentinel errors:**
   - `ring.ErrLocked`: the database file is already open and locked.
-  - `ring.ErrLapped`: the writer overwrote records past a `WithCursor` position or `WithAfter` bound.
-  - `ring.ErrClosed`: `Append`, `Scan`, or `Destroy` was called on a closed database.
+  - `ring.ErrLapped`: the writer overwrote records past a `From` cursor position.
+  - `ring.ErrClosed`: `Append`, `Scan`, `Tail`, or `Destroy` was called on a closed database.

@@ -30,7 +30,7 @@ func main() {
 	fmt.Printf("inserted %d records @ %s/record\n", count, time.Since(t)/time.Duration(count))
 	t = time.Now()
 	records := make([]Record, 0, 3)
-	for rec, err := range db.Scan(ring.WithLimit(3)) {
+	for rec, err := range db.Scan(ring.Limit(3)) {
 		check(err)
 		records = append(records, rec)
 	}
