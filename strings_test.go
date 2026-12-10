@@ -33,61 +33,74 @@ func TestStrSizes(t *testing.T) {
 	}
 }
 
-func TestStr512(t *testing.T) {
-	empty := ring.MakeStr512("")
-	if empty.String() != "" || !empty.Equal("") || empty.Equal("a") {
-		t.Fatalf("unexpected empty Str512: %q", empty.String())
+type fixedStr interface {
+	String() string
+	Equal(string) bool
+}
+
+func testFixedStr[S fixedStr](t *testing.T, maxLen int, makeFn func(string) S) {
+	t.Helper()
+
+	var zero S
+	if zero.String() != "" || !zero.Equal("") || zero.Equal("a") {
+		t.Fatalf("unexpected zero value: %q", zero.String())
 	}
 
-	exact := strings.Repeat("a", 510)
-	s := ring.MakeStr512(exact)
+	empty := makeFn("")
+	if empty.String() != "" || !empty.Equal("") || empty.Equal("a") {
+		t.Fatalf("unexpected empty value: %q", empty.String())
+	}
+
+	short := "hello"
+	s := makeFn(short)
+	if s.String() != short {
+		t.Fatalf("want %q; got %q", short, s.String())
+	}
+	if !s.Equal(short) {
+		t.Fatalf("expected Equal to return true for %q", short)
+	}
+	if s.Equal("hella") {
+		t.Fatalf("expected Equal to return false for mismatched byte")
+	}
+	if s.Equal("hell") {
+		t.Fatalf("expected Equal to return false for shorter target")
+	}
+	if s.Equal("hello!") {
+		t.Fatalf("expected Equal to return false for longer target")
+	}
+
+	exact := strings.Repeat("a", maxLen)
+	s = makeFn(exact)
 	if s.String() != exact {
 		t.Fatalf("want len %d; got %d", len(exact), len(s.String()))
 	}
 	if !s.Equal(exact) {
 		t.Fatalf("expected Equal to return true for exact string")
 	}
-	if s.Equal(exact[:509] + "b") {
-		t.Fatalf("expected Equal to return false for mismatched byte")
+	if s.Equal("b" + exact[1:]) {
+		t.Fatalf("expected Equal to return false for mismatched first byte")
+	}
+	if s.Equal(exact[:maxLen-1] + "b") {
+		t.Fatalf("expected Equal to return false for mismatched last byte")
 	}
 	if s.Equal(exact + "a") {
 		t.Fatalf("expected Equal to return false for longer target")
 	}
 
 	over := exact + "xyz"
-	trunc := ring.MakeStr512(over)
+	trunc := makeFn(over)
 	if trunc.String() != exact || !trunc.Equal(exact) || trunc.Equal(over) {
-		t.Fatalf("expected truncation to 510 bytes; got len %d", len(trunc.String()))
+		t.Fatalf("expected truncation to %d bytes; got len %d", maxLen, len(trunc.String()))
 	}
 }
 
-func TestStr1024(t *testing.T) {
-	empty := ring.MakeStr1024("")
-	if empty.String() != "" || !empty.Equal("") || empty.Equal("a") {
-		t.Fatalf("unexpected empty Str1024: %q", empty.String())
-	}
-
-	exact := strings.Repeat("b", 1022)
-	s := ring.MakeStr1024(exact)
-	if s.String() != exact {
-		t.Fatalf("want len %d; got %d", len(exact), len(s.String()))
-	}
-	if !s.Equal(exact) {
-		t.Fatalf("expected Equal to return true for exact string")
-	}
-	if s.Equal(exact[:1021] + "c") {
-		t.Fatalf("expected Equal to return false for mismatched byte")
-	}
-	if s.Equal(exact + "b") {
-		t.Fatalf("expected Equal to return false for longer target")
-	}
-
-	over := exact + "xyz"
-	trunc := ring.MakeStr1024(over)
-	if trunc.String() != exact || !trunc.Equal(exact) || trunc.Equal(over) {
-		t.Fatalf("expected truncation to 1022 bytes; got len %d", len(trunc.String()))
-	}
-}
+func TestStr16(t *testing.T)   { testFixedStr(t, 15, ring.MakeStr16) }
+func TestStr32(t *testing.T)   { testFixedStr(t, 31, ring.MakeStr32) }
+func TestStr64(t *testing.T)   { testFixedStr(t, 63, ring.MakeStr64) }
+func TestStr128(t *testing.T)  { testFixedStr(t, 127, ring.MakeStr128) }
+func TestStr256(t *testing.T)  { testFixedStr(t, 255, ring.MakeStr256) }
+func TestStr512(t *testing.T)  { testFixedStr(t, 510, ring.MakeStr512) }
+func TestStr1024(t *testing.T) { testFixedStr(t, 1022, ring.MakeStr1024) }
 
 func TestStr512And1024InDB(t *testing.T) {
 	type Entry struct {
