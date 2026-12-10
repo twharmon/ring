@@ -4,7 +4,7 @@
 
 <h1 align="center">ring</h1>
 
-`ring` is an embedded, fixed-size persistent ring buffer database for Go (`github.com/twharmon/ring`). Once the configured capacity is reached, new records overwrite the oldest ones, keeping disk usage strictly bounded while surviving process restarts. Currently supports Linux (uses `fallocate`, `mmap`, and `flock`).
+`ring` is a high-throughput, embedded, fixed-size persistent ring buffer database for Go (`github.com/twharmon/ring`). Once the configured capacity is reached, new records overwrite the oldest ones, keeping disk usage strictly bounded while surviving process restarts. Reads and writes operate directly on an `mmap`’d ring with zero heap allocations ([benchmarks](#benchmarks)). Currently supports Linux (uses `fallocate`, `mmap`, and `flock`).
 
 ## Install
 
@@ -149,3 +149,27 @@ for rec, err := range db.Tail(ctx, ring.Last(10), ring.From(&cur)) {
   - `ring.ErrLocked`: the database file is already open and locked.
   - `ring.ErrLapped`: the writer overwrote records past a `From` cursor position.
   - `ring.ErrClosed`: `Append`, `Scan`, `Tail`, or `Destroy` was called on a closed database.
+
+## Benchmarks
+
+Because `ring` pre-allocates the file and copies fixed-width structs directly into an `mmap`’d region with no serialization or per-append `fsync`, hot-path reads and writes run at memory speed with zero heap allocations (`0 B/op`, `0 allocs/op`).
+
+Sample results on Linux (`AMD Ryzen 7 7840HS`, 16-byte record / 24-byte on-disk slot, 1M-record warm ring):
+
+| Benchmark | Latency | Throughput | Allocs |
+| :--- | ---: | ---: | ---: |
+| `Append` (1 writer) | ~4.0 ns/op | ~250M appends/s | 0 |
+| `Append` (2 writers) | ~9.7 ns/op | ~103M appends/s | 0 |
+| `Append` (8 writers) | ~24.3 ns/op | ~41M appends/s | 0 |
+| `Append` (64 writers) | ~46.0 ns/op | ~22M appends/s | 0 |
+| `Scan(Limit(100))` | ~334 ns/op | ~300M records/s | 0 |
+
+Reproduce locally with:
+
+```sh
+go test -bench=. -benchmem ./...
+```
+
+- **Persistence model:** `Append` writes directly to `MAP_SHARED` memory without calling `msync`/`fsync` per write. Appends survive process crashes, while power-loss durability depends on kernel dirty-page writeback.
+- **Scaling factors:** Throughput depends on record size (larger structs become memory-bandwidth bound), mutex contention across concurrent writers, and underlying storage bandwidth if sustained writes or ring size exceed available page cache.
+- **Fast recovery:** Reopening an existing database locates the write head via `O(log N)` binary search rather than scanning the file.
