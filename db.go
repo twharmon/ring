@@ -15,13 +15,21 @@ import (
 )
 
 var (
+	// ErrClosed is returned when an operation is attempted on a closed database.
 	ErrClosed = errors.New("ring: db closed")
+	// ErrLapped is returned by Scan or Tail when the writer overwrites records
+	// past a reader's cursor.
 	ErrLapped = errors.New("ring: reader lapped by writer")
+	// ErrLocked is returned by Open when the database file is already locked by
+	// another handle or process.
 	ErrLocked = errors.New("ring: db locked")
 )
 
 const scanChunkSize = 64
 
+// DB is an embedded, fixed-size persistent ring buffer database storing records
+// of type T. Methods on DB are safe for concurrent use by multiple goroutines
+// within a single process.
 type DB[T any] struct {
 	mu             sync.Mutex
 	path           string
@@ -36,7 +44,10 @@ type DB[T any] struct {
 	notify         chan struct{}
 }
 
+// Cursor tracks a reader's position across Scan and Tail calls. Its zero value
+// starts from the default position for the operation.
 type Cursor struct {
+	// Seq is the sequence number of the last yielded record.
 	Seq uint64
 }
 
@@ -50,6 +61,7 @@ const (
 	readOptLast
 )
 
+// ReadOption configures a Scan or Tail operation.
 type ReadOption struct {
 	kind   readOptionKind
 	cursor *Cursor
@@ -57,10 +69,13 @@ type ReadOption struct {
 	last   int
 }
 
+// From configures Scan or Tail to resume from c and update c with the sequence
+// number of each yielded record.
 func From(c *Cursor) ReadOption {
 	return ReadOption{kind: readOptFrom, cursor: c}
 }
 
+// Limit caps the maximum number of records yielded by Scan or Tail.
 func Limit(n int) ReadOption {
 	return ReadOption{kind: readOptLimit, limit: n}
 }
@@ -80,6 +95,7 @@ type openConfig struct {
 	overwrite bool
 }
 
+// OpenOption configures how Open initializes or opens a database file.
 type OpenOption func(*openConfig)
 
 // Overwrite truncates and reinitializes an existing file if its header is
@@ -99,15 +115,20 @@ const (
 	capacityBytes
 )
 
+// Capacity specifies the fixed storage capacity of a database, constructed with
+// Records or Bytes.
 type Capacity struct {
 	kind capacityKind
 	n    int64
 }
 
+// Records returns a Capacity that holds exactly n records.
 func Records(n int64) Capacity {
 	return Capacity{kind: capacityRecords, n: n}
 }
 
+// Bytes returns a Capacity that fits as many records as possible within n bytes,
+// including the file header.
 func Bytes(n int64) Capacity {
 	return Capacity{kind: capacityBytes, n: n}
 }
@@ -145,6 +166,11 @@ type record[T any] struct {
 
 var magic = [4]byte{'R', 'I', 'N', 'G'}
 
+// Open opens or creates a persistent ring buffer database at path with the
+// given capacity. T must be a struct whose fields are all exported,
+// non-anonymous, and of supported fixed-width types. Open acquires a
+// non-blocking exclusive file lock and returns ErrLocked if the file is already
+// open.
 func Open[T any](path string, cap Capacity, opts ...OpenOption) (*DB[T], error) {
 	var cfg openConfig
 	for _, opt := range opts {
@@ -261,6 +287,8 @@ func (db *DB[T]) notifyLocked() {
 	}
 }
 
+// Append writes v to the database, overwriting the oldest record once capacity
+// is reached. It returns ErrClosed if the database has been closed.
 func (db *DB[T]) Append(v T) error {
 	db.mu.Lock()
 	if db.records == nil {
@@ -675,12 +703,16 @@ func (db *DB[T]) closeLocked(remove bool) error {
 	return errors.Join(munmapErr, removeErr, closeErr)
 }
 
+// Close unmaps the database file, releases its file lock, and closes it.
+// Pending Tail calls wake up and terminate with ErrClosed.
 func (db *DB[T]) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	return db.closeLocked(false)
 }
 
+// Destroy closes the database and removes its underlying file from disk.
+// It returns ErrClosed if the database has already been closed.
 func (db *DB[T]) Destroy() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
